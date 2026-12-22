@@ -1,0 +1,382 @@
+name: Build OpenWrt H660GM-A BEACON2 diagnostic (Airtel)
+
+# RAM-only diagnostic images that report how far boot gets, without serial.
+# Every patch is asserted; there is no "|| true" on anything that matters.
+#
+# Signals, earliest first:
+#   INTERNET LED on        kernel reached its GPIO/LED drivers
+#   AUTH LED blinking red  kernel panicked
+#   loop ~19 s longer      kernel panicked (panic reboot delay 1 s -> 20 s)
+#   TEL LED solid          userspace reached
+#   TEL LED blinking       Ethernet driver loaded, lan ports exist
+#   UDP to port 6666       beacon text + kernel log
+#
+# Two images:
+#   airtel-min  NAND, PCIe and USB disabled (never touches flash once running)
+#   airtel      NAND enabled, PCIe and USB disabled
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      OPENWRT_SHA: 4c9b8b49c42ae9b2dcef17f2372be1cea24548ab
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3 python3-distutils rsync unzip zlib1g-dev file wget time xxd \
+            device-tree-compiler qemu-user-static binfmt-support
+
+      - name: Clone OpenWrt at the reviewed commit
+        run: |
+          git init openwrt
+          cd openwrt
+          git remote add origin https://github.com/openwrt/openwrt.git
+          git fetch --depth 1 origin "$OPENWRT_SHA"
+          git checkout FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$OPENWRT_SHA"
+
+      - name: Patch image recipe
+        working-directory: openwrt
+        run: |
+          MK=target/linux/econet/image/Makefile
+          sed -i 's#^  KERNEL_INITRAMFS := kernel-bin | append-dtb$#  KERNEL_INITRAMFS := kernel-bin | append-dtb | lzma | kernel-trx#' "$MK"
+          grep -qx '  KERNEL_INITRAMFS := kernel-bin | append-dtb | lzma | kernel-trx' "$MK"
+
+          # Keep 4 MiB padding for normal kernels; use 8 MiB only when needed.
+          TRX=target/linux/econet/image/tclinux-trx.sh
+          sed -i '/^header_plus_kernel_len=/a [ "$header_plus_kernel_len" -lt "$PAD_ROOTFS_OFFSET_TO" ] || PAD_ROOTFS_OFFSET_TO=$((8 * 1024 * 1024))' "$TRX"
+          test "$(grep -c '8 \* 1024 \* 1024' "$TRX")" = 1
+          sh -n "$TRX"
+
+          EN=target/linux/econet/image/en7528.mk
+          sed -i 's#^  DEVICE_PACKAGES := kmod-usb2 kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap$#  DEVICE_PACKAGES :=#' "$EN"
+          grep -qx '  DEVICE_PACKAGES :=' "$EN"
+          cat >> "$EN" <<'EOF'
+
+          define Device/dasan_h660gm-a-airtel-min
+            $(Device/dasan_h660gm-a)
+            DEVICE_VARIANT := Airtel minimal
+            DEVICE_DTS := en7528_dasan_h660gm-a-airtel-min
+          endef
+          TARGET_DEVICES += dasan_h660gm-a-airtel-min
+          EOF
+          grep -qx 'define Device/dasan_h660gm-a-airtel-min' "$EN"
+
+      - name: Patch device tree
+        working-directory: openwrt
+        run: |
+          D=target/linux/econet/dts
+          test -f "$D/en7528_dasan_h660gm-a-airtel.dts"
+          cat >> "$D/en7528_dasan_h660gm-a-airtel.dts" <<'EOF'
+
+          /* Diagnostic build */
+          &pcie0 { status = "disabled"; };
+          &pcie1 { status = "disabled"; };
+          &usb { status = "disabled"; };
+          &gmac0 {
+          	/* Do not make Ethernet depend on reading a MAC from NAND */
+          	/delete-property/ nvmem-cells;
+          	/delete-property/ nvmem-cell-names;
+          };
+          &led_internet { default-state = "on"; };
+          &led_auth { panic-indicator; };
+          EOF
+          cat > "$D/en7528_dasan_h660gm-a-airtel-min.dts" <<'EOF'
+          // SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+          #include "en7528_dasan_h660gm-a-airtel.dts"
+
+          &nand { status = "disabled"; };
+          EOF
+
+      - name: Patch kernel config
+        working-directory: openwrt
+        run: |
+          CFG=target/linux/econet/en7528/config-6.18
+          test -f "$CFG"
+          sed -i -E '/CONFIG_(PANIC_TIMEOUT|LEDS_GPIO|LEDS_TRIGGER_PANIC)[ =]/d' "$CFG"
+          cat >> "$CFG" <<'EOF'
+          CONFIG_LEDS_GPIO=y
+          CONFIG_LEDS_TRIGGER_PANIC=y
+          CONFIG_PANIC_TIMEOUT=20
+          EOF
+          tail -n 4 "$CFG"
+
+      - name: Add beacon
+        working-directory: openwrt
+        run: |
+          mkdir -p files/lib/preinit files/sbin
+          cat > files/lib/preinit/00_beacon <<'EOF'
+          beacon_start() {
+          	/sbin/beacon </dev/null >/dev/null 2>&1 &
+          }
+          boot_hook_add preinit_main beacon_start
+          EOF
+
+          cat > files/sbin/beacon <<'EOF'
+          #!/bin/sh
+          # BEACON_TEST=1 sends on loopback only (used by the build's self-test).
+          PORT=6666
+          DST=255.255.255.255
+          COUNT=600
+          [ -n "$BEACON_TEST" ] && { DST=127.255.255.255; COUNT=1; }
+
+          say() { [ -n "$BEACON_TEST" ] || echo "beacon: $*" > /dev/kmsg; }
+
+          # One datagram per read, kept below the Ethernet MTU.
+          send() {
+          	timeout 5 socat -b 1200 -u - \
+          		"UDP4-DATAGRAM:$DST:$PORT,broadcast,so-bindtodevice=$1"
+          }
+
+          tel_led() {
+          	local d=/sys/class/leds/green:tel
+          	[ -d "$d" ] || return 0
+          	case "$1" in
+          	on)
+          		echo none > "$d/trigger"
+          		echo 255 > "$d/brightness"
+          		;;
+          	blink)
+          		echo timer > "$d/trigger"
+          		echo 200 > "$d/delay_on"
+          		echo 200 > "$d/delay_off"
+          		;;
+          	esac
+          }
+
+          active_ports() {
+          	local p
+          	if [ -n "$BEACON_TEST" ]; then
+          		echo lo
+          		return
+          	fi
+          	if ip -4 addr show dev br-lan 2>/dev/null | grep -q 'inet '; then
+          		for p in lan1 lan2 lan3 lan4; do
+          			ip -4 addr flush dev "$p" 2>/dev/null
+          		done
+          		echo br-lan
+          		return
+          	fi
+          	for p in lan1 lan2 lan3 lan4; do
+          		[ -d "/sys/class/net/$p" ] || continue
+          		ip link set dev "$p" up 2>/dev/null
+          		ip -4 addr add 192.168.1.1/24 dev "$p" 2>/dev/null
+          		echo "$p"
+          	done
+          }
+
+          if [ -z "$BEACON_TEST" ]; then
+          	tel_led on
+          	say "userspace reached"
+          	insmod econet-eth
+          	say "insmod econet-eth rc=$?"
+          	n=0
+          	while [ ! -d /sys/class/net/lan1 ] && [ "$n" -lt 10 ]; do
+          		n=$((n + 1))
+          		sleep 1
+          	done
+          	if [ -d /sys/class/net/lan1 ]; then
+          		tel_led blink
+          		say "lan ports present after ${n}s"
+          	else
+          		say "no lan ports after ${n}s"
+          	fi
+          fi
+
+          i=0
+          while [ "$i" -lt "$COUNT" ]; do
+          	for p in $(active_ports); do
+          		echo "BEACON2 i=$i port=$p uptime=$(cut -d' ' -f1 /proc/uptime)" | send "$p"
+          		if [ $((i % 5)) -eq 0 ]; then
+          			{
+          				echo "== mtd"
+          				cat /proc/mtd
+          				echo "== dmesg"
+          				dmesg
+          				echo "== end"
+          			} 2>/dev/null | send "$p"
+          		fi
+          	done
+          	i=$((i + 1))
+          	sleep 1
+          done
+          EOF
+          chmod 0755 files/sbin/beacon
+          sh -n files/sbin/beacon
+          sh -n files/lib/preinit/00_beacon
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Write and check seed config
+        working-directory: openwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_econet=y
+          CONFIG_TARGET_econet_en7528=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_DEVICE_econet_en7528_DEVICE_dasan_h660gm-a-airtel=y
+          CONFIG_TARGET_DEVICE_econet_en7528_DEVICE_dasan_h660gm-a-airtel-min=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y
+          CONFIG_PACKAGE_socat=y
+          CONFIG_PACKAGE_ubi-utils=y
+          CONFIG_PACKAGE_nand-utils=y
+          # CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+          EOF
+          make defconfig
+          for S in \
+            CONFIG_TARGET_DEVICE_econet_en7528_DEVICE_dasan_h660gm-a-airtel \
+            CONFIG_TARGET_DEVICE_econet_en7528_DEVICE_dasan_h660gm-a-airtel-min \
+            CONFIG_TARGET_ROOTFS_INITRAMFS \
+            CONFIG_PACKAGE_socat \
+            CONFIG_PACKAGE_kmod-econet-eth
+          do
+            grep -qx "$S=y" .config || { echo "FATAL: $S is not set"; exit 1; }
+          done
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make download -j8
+
+      - name: Build toolchain and kernel
+        working-directory: openwrt
+        run: |
+          make -j"$(nproc)" tools/install
+          make -j"$(nproc)" toolchain/install
+          make -j"$(nproc)" target/linux/compile || make -j1 V=s target/linux/compile
+
+      - name: Check kernel config
+        working-directory: openwrt
+        run: |
+          KCFG=$(ls build_dir/target-*/linux-econet_en7528/linux-6.18*/.config)
+          test "$(echo "$KCFG" | wc -l)" = 1
+          for S in CONFIG_LEDS_GPIO=y CONFIG_LEDS_TRIGGER_PANIC=y CONFIG_PANIC_TIMEOUT=20 \
+                   CONFIG_PANIC_ON_OOPS=y CONFIG_NET_DSA_MT7530=y CONFIG_NET_DSA_TAG_MTK=y
+          do
+            grep -qx "$S" "$KCFG" || { echo "FATAL: missing $S"; exit 1; }
+            echo "OK $S"
+          done
+
+      - name: Build images
+        working-directory: openwrt
+        run: make -j"$(nproc)" || make -j1 V=s
+
+      - name: Check device trees
+        working-directory: openwrt
+        run: |
+          K=$(ls -d build_dir/target-*/linux-econet_en7528)
+          for V in airtel airtel-min; do
+            B="$K/image-en7528_dasan_h660gm-a-$V.dtb"
+            test -f "$B"
+            test "$(fdtget "$B" /leds/internet default-state)" = on
+            fdtget -p "$B" /leds/auth | grep -x panic-indicator >/dev/null
+            test "$(fdtget "$B" /pcie@1fb81000 status)" = disabled
+            test "$(fdtget "$B" /pcie@1fb83000 status)" = disabled
+            test "$(fdtget "$B" /usb@1fb90000 status)" = disabled
+            test "$(fdtget "$B" /ethernet@1fb50000/mac@0 status)" = okay
+            if fdtget -p "$B" /ethernet@1fb50000/mac@0 | grep nvmem; then exit 1; fi
+            echo "OK $V nand=$(fdtget "$B" /spi@1fa10000/nand@0 status)"
+          done
+          test "$(fdtget "$K/image-en7528_dasan_h660gm-a-airtel.dtb" /spi@1fa10000/nand@0 status)" = okay
+          test "$(fdtget "$K/image-en7528_dasan_h660gm-a-airtel-min.dtb" /spi@1fa10000/nand@0 status)" = disabled
+
+      - name: Check root filesystem and run the beacon under emulation
+        working-directory: openwrt
+        run: |
+          R=$(ls -d build_dir/target-*/root-econet)
+          test -x "$R/sbin/beacon"
+          test -f "$R/lib/preinit/00_beacon"
+          test -n "$(find "$R/lib/modules" -name econet-eth.ko)"
+          sudo rm -rf /tmp/root && sudo cp -a "$R" /tmp/root
+          sudo mkdir -p /tmp/root/proc /tmp/root/dev
+          sudo mount --bind /proc /tmp/root/proc
+          sudo mount --bind /dev /tmp/root/dev
+          cat > /tmp/recv.py <<'EOF'
+          import socket, sys, time
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+          s.bind(("", 6666))
+          s.settimeout(1)
+          print("listening", flush=True)
+          data, sizes, end = b"", [], time.time() + 60
+          while time.time() < end and b"== end" not in data:
+              try:
+                  p = s.recv(65535)
+              except socket.timeout:
+                  continue
+              sizes.append(len(p))
+              data += p
+          print("datagrams", len(sizes), "largest", max(sizes or [0]))
+          print(data[:200])
+          ok = data.startswith(b"BEACON2 i=0 port=lo") and b"== end" in data and max(sizes) <= 1200
+          sys.exit(0 if ok else 1)
+          EOF
+          python3 /tmp/recv.py &
+          RX=$!
+          sleep 2
+          sudo env BEACON_TEST=1 chroot /tmp/root /bin/sh /sbin/beacon
+          wait "$RX"
+          sudo umount /tmp/root/proc /tmp/root/dev
+
+      - name: Check final images
+        working-directory: openwrt
+        run: |
+          cat > /tmp/check.py <<'EOF'
+          import glob, hashlib, lzma, struct, subprocess, sys, zlib
+          vm = glob.glob("build_dir/target-*/linux-econet_en7528/linux-6.18*/vmlinux")
+          assert len(vm) == 1, vm
+          out = subprocess.check_output(["readelf", "-lW", vm[0]], text=True)
+          load = min(int(l.split()[2], 16) & 0xffffffff
+                     for l in out.splitlines() if l.split()[:1] == ["LOAD"])
+          print("vmlinux load address", hex(load))
+          for v in ("airtel", "airtel-min"):
+              f = f"bin/targets/econet/en7528/openwrt-econet-en7528-dasan_h660gm-a-{v}-initramfs-kernel.bin"
+              b = open(f, "rb").read()
+              magic, hlen, total, crc = struct.unpack_from("<4sIII", b, 0)
+              klen, rlen = struct.unpack_from("<II", b, 80)
+              addr, = struct.unpack_from("<I", b, 124)
+              assert magic == b"HDR2" and hlen == 256, "header"
+              assert total == len(b) == 8 * 1024 * 1024, "size"
+              assert crc == zlib.crc32(b[256:]) ^ 0xffffffff, "crc"
+              assert klen == len(b) - 256 and rlen == 0, "lengths"
+              assert addr == 0x80020000, "load address"
+              usize, = struct.unpack_from("<Q", b, 256 + 5)
+              d = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+              k = d.decompress(b[256:], max_length=usize)
+              assert len(k) == usize, "decompress"
+              assert usize <= 7480 * 1024, "exceeds bootloader buffer"
+              assert load >= addr + usize, "kernel would overwrite its own loader"
+              assert b"dasan,h660gm-a-airtel" in k, "device tree missing"
+              print("OK", v, len(b), "unpacked", usize, hashlib.sha256(b).hexdigest())
+          EOF
+          python3 /tmp/check.py
+
+      - name: Upload images
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-h660gm-a-airtel-beacon2
+          path: |
+            openwrt/bin/targets/econet/en7528/*airtel*initramfs-kernel.bin
+            openwrt/bin/targets/econet/en7528/sha256sums
+          if-no-files-found: error
