@@ -1,8 +1,8 @@
 name: Build OpenWrt H660GM-A repeater with USB storage (Airtel)
 
 # Same pinned sources as build-repeater2.yml, without relayd, plus USB drives
-# (FAT32, exFAT, NTFS, ext4), Samba file sharing and a DLNA media server.
-# File sharing and DLNA stay off until they are set up on the router.
+# (FAT32, exFAT, NTFS, ext4) and Samba file sharing.
+# File sharing stays off until it is set up on the router.
 #
 # No Wi-Fi names or passwords belong in this file.
 on:
@@ -119,12 +119,11 @@ jobs:
           CONFIG_PACKAGE_block-mount=y
           CONFIG_PACKAGE_e2fsprogs=y
           CONFIG_PACKAGE_samba4-server=y
+          # CONFIG_SAMBA4_SERVER_WSDD2 is not set
           # CONFIG_SAMBA4_SERVER_NETBIOS is not set
           # CONFIG_SAMBA4_SERVER_AVAHI is not set
           # CONFIG_SAMBA4_SERVER_AD_DC is not set
           CONFIG_PACKAGE_luci-app-samba4=y
-          CONFIG_PACKAGE_minidlna=y
-          CONFIG_PACKAGE_luci-app-minidlna=y
           EOF
           make defconfig
           for S in TARGET_DEVICE_econet_en7528_DEVICE_dasan_h660gm-a-airtel \
@@ -136,12 +135,12 @@ jobs:
                    PACKAGE_kmod-fs-exfat PACKAGE_kmod-fs-ntfs3 PACKAGE_kmod-fs-ext4 \
                    PACKAGE_kmod-nls-cp437 PACKAGE_kmod-nls-iso8859-1 PACKAGE_kmod-nls-utf8 \
                    PACKAGE_block-mount PACKAGE_e2fsprogs PACKAGE_samba4-server \
-                   PACKAGE_luci-app-samba4 PACKAGE_minidlna PACKAGE_luci-app-minidlna
+                   PACKAGE_luci-app-samba4
           do
             grep -qx "CONFIG_$S=y" .config || { echo "FATAL: CONFIG_$S is not set"; exit 1; }
             echo "OK $S"
           done
-          for S in PACKAGE_relayd SAMBA4_SERVER_NETBIOS SAMBA4_SERVER_AVAHI SAMBA4_SERVER_AD_DC; do
+          for S in PACKAGE_relayd SAMBA4_SERVER_WSDD2 SAMBA4_SERVER_NETBIOS SAMBA4_SERVER_AVAHI SAMBA4_SERVER_AD_DC; do
             if grep -qx "CONFIG_$S=y" .config; then echo "FATAL: CONFIG_$S should be off"; exit 1; fi
           done
 
@@ -184,7 +183,7 @@ jobs:
           grep -rqw mt7615e "$R/etc/modules.d"
           test -n "$(find "$R/lib/firmware" -name 'mt7663*')"
           test -n "$(find "$R/lib/firmware" -name 'mt7603*')"
-          for F in usr/sbin/smbd usr/bin/smbpasswd usr/sbin/minidlnad sbin/block usr/sbin/uhttpd usr/sbin/px5g usr/sbin/wpad sbin/en75_chboot \
+          for F in usr/sbin/smbd usr/bin/smbpasswd sbin/block usr/sbin/uhttpd usr/sbin/px5g usr/sbin/wpad sbin/en75_chboot \
                    sbin/sysupgrade www/luci-static etc/init.d/samba4 etc/uci-defaults/90-https-redirect etc/uci-defaults/91-storage-defaults; do
             test -e "$R/$F" || { echo "FATAL: missing $F"; exit 1; }
           done
