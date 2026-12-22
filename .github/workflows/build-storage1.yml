@@ -1,0 +1,234 @@
+name: Build OpenWrt H660GM-A repeater with USB storage (Airtel)
+
+# Same pinned sources as build-repeater2.yml, without relayd, plus USB drives
+# (FAT32, exFAT, NTFS, ext4), Samba file sharing and a DLNA media server.
+# File sharing and DLNA stay off until they are set up on the router.
+#
+# No Wi-Fi names or passwords belong in this file.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-storage1.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      OPENWRT_SHA: 4c9b8b49c42ae9b2dcef17f2372be1cea24548ab
+      PACKAGES_SHA: ae17abe19c50927ee6ff43676034ea30dc09ffd8
+      LUCI_SHA: 363c31d557c3503867f769f4b711115b7ca5ac38
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3 python3-distutils rsync unzip zlib1g-dev file wget time xxd \
+            device-tree-compiler
+
+      - name: Clone OpenWrt at the reviewed commit
+        run: |
+          git init openwrt
+          cd openwrt
+          git remote add origin https://github.com/openwrt/openwrt.git
+          git fetch --depth 1 origin "$OPENWRT_SHA"
+          git checkout FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$OPENWRT_SHA"
+
+      - name: Install pinned feeds
+        working-directory: openwrt
+        run: |
+          cat > feeds.conf <<EOF
+          src-git packages https://github.com/openwrt/packages.git^$PACKAGES_SHA
+          src-git luci https://github.com/openwrt/luci.git^$LUCI_SHA
+          EOF
+          ./scripts/feeds update -a
+          test "$(git -C feeds/packages rev-parse HEAD)" = "$PACKAGES_SHA"
+          test "$(git -C feeds/luci rev-parse HEAD)" = "$LUCI_SHA"
+          ./scripts/feeds install -a
+
+      - name: Set image recipe and defaults
+        working-directory: openwrt
+        run: |
+          EN=target/linux/econet/image/en7528.mk
+          sed -i 's#^  DEVICE_PACKAGES := kmod-usb2 kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap$#  DEVICE_PACKAGES := kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap#' "$EN"
+          grep -qx '  DEVICE_PACKAGES := kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap' "$EN"
+
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/90-https-redirect <<'EOF'
+          uci -q get uhttpd.main >/dev/null || exit 0
+          uci set uhttpd.main.redirect_https=1
+          uci commit uhttpd
+          exit 0
+          EOF
+          sh -n files/etc/uci-defaults/90-https-redirect
+
+          cat > files/etc/uci-defaults/91-storage-defaults <<'EOF'
+          # Keep file sharing off until a share has been configured.
+          if ! uci -q get samba4.@sambashare[0] >/dev/null; then
+            [ -x /etc/init.d/samba4 ] && /etc/init.d/samba4 disable
+          fi
+          # No IPv6 announcements on the repeater network when they are turned off.
+          if [ "$(uci -q get dhcp.lan.ra)" = disabled ] && [ -x /etc/init.d/odhcpd ]; then
+            /etc/init.d/odhcpd disable
+          fi
+          exit 0
+          EOF
+          sh -n files/etc/uci-defaults/91-storage-defaults
+
+      - name: Write and check seed config
+        working-directory: openwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_econet=y
+          CONFIG_TARGET_econet_en7528=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_DEVICE_econet_en7528_DEVICE_dasan_h660gm-a-airtel=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
+          CONFIG_PACKAGE_kmod-mt7603=y
+          CONFIG_PACKAGE_kmod-mt7615e=y
+          CONFIG_PACKAGE_kmod-mt7663-firmware-ap=y
+          CONFIG_PACKAGE_wpad-basic-mbedtls=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_ubi-utils=y
+          CONFIG_PACKAGE_nand-utils=y
+          CONFIG_PACKAGE_kmod-usb-storage=y
+          CONFIG_PACKAGE_kmod-fs-vfat=y
+          CONFIG_PACKAGE_kmod-fs-exfat=y
+          CONFIG_PACKAGE_kmod-fs-ntfs3=y
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_kmod-nls-cp437=y
+          CONFIG_PACKAGE_kmod-nls-iso8859-1=y
+          CONFIG_PACKAGE_kmod-nls-utf8=y
+          CONFIG_PACKAGE_block-mount=y
+          CONFIG_PACKAGE_e2fsprogs=y
+          CONFIG_PACKAGE_samba4-server=y
+          # CONFIG_SAMBA4_SERVER_NETBIOS is not set
+          # CONFIG_SAMBA4_SERVER_AVAHI is not set
+          # CONFIG_SAMBA4_SERVER_AD_DC is not set
+          CONFIG_PACKAGE_luci-app-samba4=y
+          CONFIG_PACKAGE_minidlna=y
+          CONFIG_PACKAGE_luci-app-minidlna=y
+          EOF
+          make defconfig
+          for S in TARGET_DEVICE_econet_en7528_DEVICE_dasan_h660gm-a-airtel \
+                   TARGET_ROOTFS_SQUASHFS PACKAGE_kmod-mt7603 PACKAGE_kmod-mt7615e \
+                   PACKAGE_kmod-mt7663-firmware-ap PACKAGE_kmod-econet-eth \
+                   PACKAGE_wpad-basic-mbedtls PACKAGE_iw PACKAGE_luci \
+                   PACKAGE_luci-ssl PACKAGE_libustream-mbedtls PACKAGE_px5g-mbedtls \
+                   PACKAGE_kmod-usb-storage PACKAGE_kmod-scsi-core PACKAGE_kmod-fs-vfat \
+                   PACKAGE_kmod-fs-exfat PACKAGE_kmod-fs-ntfs3 PACKAGE_kmod-fs-ext4 \
+                   PACKAGE_kmod-nls-cp437 PACKAGE_kmod-nls-iso8859-1 PACKAGE_kmod-nls-utf8 \
+                   PACKAGE_block-mount PACKAGE_e2fsprogs PACKAGE_samba4-server \
+                   PACKAGE_luci-app-samba4 PACKAGE_minidlna PACKAGE_luci-app-minidlna
+          do
+            grep -qx "CONFIG_$S=y" .config || { echo "FATAL: CONFIG_$S is not set"; exit 1; }
+            echo "OK $S"
+          done
+          for S in PACKAGE_relayd SAMBA4_SERVER_NETBIOS SAMBA4_SERVER_AVAHI SAMBA4_SERVER_AD_DC; do
+            if grep -qx "CONFIG_$S=y" .config; then echo "FATAL: CONFIG_$S should be off"; exit 1; fi
+          done
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make download -j8
+
+      - name: Build
+        working-directory: openwrt
+        run: make -j"$(nproc)" || make -j1 V=s
+
+      - name: Check device tree and root filesystem
+        working-directory: openwrt
+        run: |
+          K=$(ls -d build_dir/target-*/linux-econet_en7528)
+          B="$K/image-en7528_dasan_h660gm-a-airtel.dtb"
+          test -f "$B"
+          for N in /pcie@1fb81000 /pcie@1fb83000 /spi@1fa10000/nand@0 /ethernet@1fb50000/mac@0; do
+            test "$(fdtget "$B" "$N" status)" = okay
+          done
+          # Fixed Ethernet address from flash, and the full-size 5 GHz calibration.
+          test "$(fdtget "$B" /ethernet@1fb50000/mac@0 nvmem-cell-names)" = mac-address
+          P=/spi@1fa10000/nand@0/partitions/partition@ddc0000/nvmem-layout
+          test "$(fdtget -t x "$B" $P/eeprom@40000 reg)" = "40000 4da8"
+          echo "OK device tree"
+
+          KCFG=$(ls "$K"/linux-6.18*/.config)
+          grep -qx CONFIG_PCIE_MEDIATEK=y "$KCFG"
+          grep -qx CONFIG_MTD_UBI=y "$KCFG"
+          grep -qx CONFIG_UBIFS_FS=y "$KCFG"
+          grep -qx CONFIG_USB_XHCI_MTK=y "$KCFG"
+          grep -qx CONFIG_MSDOS_PARTITION=y "$KCFG"
+          grep -qx CONFIG_EFI_PARTITION=y "$KCFG"
+
+          R=$(ls -d build_dir/target-*/root-econet)
+          for M in mt7603e mt7615e econet-eth usb-storage sd_mod vfat exfat ntfs3 ext4; do
+            test -n "$(find "$R/lib/modules" -name "$M.ko")" || { echo "FATAL: no $M.ko"; exit 1; }
+          done
+          grep -rqw mt7603e "$R/etc/modules.d"
+          grep -rqw mt7615e "$R/etc/modules.d"
+          test -n "$(find "$R/lib/firmware" -name 'mt7663*')"
+          test -n "$(find "$R/lib/firmware" -name 'mt7603*')"
+          for F in usr/sbin/smbd usr/bin/smbpasswd usr/sbin/minidlnad sbin/block usr/sbin/uhttpd usr/sbin/px5g usr/sbin/wpad sbin/en75_chboot \
+                   sbin/sysupgrade www/luci-static etc/init.d/samba4 etc/uci-defaults/90-https-redirect etc/uci-defaults/91-storage-defaults; do
+            test -e "$R/$F" || { echo "FATAL: missing $F"; exit 1; }
+          done
+          test ! -e "$R/etc/init.d/radio"
+          test ! -e "$R/usr/sbin/hw-start"
+          test ! -e "$R/usr/sbin/relayd"
+          echo "OK root filesystem"
+
+      - name: Check final images
+        working-directory: openwrt
+        run: |
+          cat > /tmp/check.py <<'EOF'
+          import hashlib, io, lzma, struct, tarfile, zlib
+          MiB = 1024 * 1024
+          base = "bin/targets/econet/en7528/openwrt-econet-en7528-dasan_h660gm-a-airtel-squashfs-"
+          b = open(base + "tclinux.trx", "rb").read()
+          magic, hlen, total, crc = struct.unpack_from("<4sIII", b, 0)
+          klen, rlen = struct.unpack_from("<II", b, 80)
+          addr, = struct.unpack_from("<I", b, 124)
+          assert magic == b"HDR2" and hlen == 256, "header"
+          assert total == 4 * MiB and len(b) <= 32 * MiB, "size"
+          assert b[total:total + 4] == b"UBI#", "ubi"
+          assert crc == zlib.crc32(b[256:total]) ^ 0xffffffff, "crc"
+          assert klen == total - 256 and rlen == 0, "lengths"
+          assert addr == 0x80020000, "load address"
+          usize, = struct.unpack_from("<Q", b, 256 + 5)
+          assert usize <= 7480 * 1024, "exceeds bootloader buffer"
+          k = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(b[256:total], max_length=usize)
+          assert len(k) == usize and b"dasan,h660gm-a-airtel" in k, "kernel"
+          print("OK trx", len(b), "unpacked", usize, hashlib.sha256(b).hexdigest())
+          s = open(base + "sysupgrade.bin", "rb").read()
+          names = tarfile.open(fileobj=io.BytesIO(s)).getnames()
+          assert any(n.endswith("/kernel") for n in names) and any(n.endswith("/root") for n in names), names
+          print("OK sysupgrade", len(s), names, hashlib.sha256(s).hexdigest())
+          EOF
+          python3 /tmp/check.py
+
+      - name: Upload images
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: openwrt-h660gm-a-airtel-storage1
+          path: |
+            openwrt/bin/targets/econet/en7528/*airtel*
+            openwrt/bin/targets/econet/en7528/*.manifest
+            openwrt/bin/targets/econet/en7528/*.buildinfo
+            openwrt/bin/targets/econet/en7528/sha256sums
+          if-no-files-found: error
